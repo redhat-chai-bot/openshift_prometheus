@@ -380,6 +380,9 @@ func (c *flagConfig) setFeatureListOptions(logger *slog.Logger) error {
 				c.enableQueryCost = true
 				c.web.EnableQueryCost = true
 				logger.Info("Experimental query cost guardrails enabled.")
+			case "lenient-wal-reader":
+				features.Enable(features.TSDB, "lenient_wal_reader")
+				logger.Info("Experimental lenient WAL reader enabled. CRC/format errors will be skipped during WAL replay.")
 			default:
 				logger.Warn("Unknown option for --enable-feature", "option", o)
 			}
