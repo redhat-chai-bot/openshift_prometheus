@@ -218,7 +218,7 @@ func (r *LiveReader) buildRecord() (bool, error) {
 
 		r.precomprBuf = append(r.precomprBuf, temp...)
 
-		if err := validateRecord(rt, r.index); err != nil {
+		if action, err := validateRecord(rt, r.index); action != acceptRec {
 			r.index = 0
 			return false, err
 		}
@@ -236,34 +236,43 @@ func (r *LiveReader) buildRecord() (bool, error) {
 	}
 }
 
-// Returns an error if the recType and i indicate an invalid record sequence.
-// As an example, if i is > 0 because we've read some amount of a partial record
-// (recFirst, recMiddle, etc. but not recLast) and then we get another recFirst or recFull
-// instead of a recLast or recMiddle we would have an invalid record.
-func validateRecord(typ recType, i int) error {
+// recAction tells callers what to do after validateRecord checks
+// a record type against the current fragment-sequence position.
+type recAction int
+
+const (
+	acceptRec recAction = iota // Record is valid; keep processing.
+	resetRec                   // Record starts a new sequence; drop the in-progress buffer and re-use this record.
+	skipRec                    // Record is an orphan continuation; discard it.
+	rejectRec                  // Record type is unknown or otherwise invalid; discard.
+)
+
+// validateRecord returns an action and optional error for the given recType and
+// fragment-sequence index. When the action is acceptRec, err is nil.
+func validateRecord(typ recType, i int) (recAction, error) {
 	switch typ {
 	case recFull:
 		if i != 0 {
-			return errors.New("unexpected full record")
+			return resetRec, errors.New("unexpected full record")
 		}
-		return nil
+		return acceptRec, nil
 	case recFirst:
 		if i != 0 {
-			return errors.New("unexpected first record, dropping buffer")
+			return resetRec, errors.New("unexpected first record, dropping buffer")
 		}
-		return nil
+		return acceptRec, nil
 	case recMiddle:
 		if i == 0 {
-			return errors.New("unexpected middle record, dropping buffer")
+			return skipRec, errors.New("unexpected middle record, dropping buffer")
 		}
-		return nil
+		return acceptRec, nil
 	case recLast:
 		if i == 0 {
-			return errors.New("unexpected last record, dropping buffer")
+			return skipRec, errors.New("unexpected last record, dropping buffer")
 		}
-		return nil
+		return acceptRec, nil
 	default:
-		return fmt.Errorf("unexpected record type %d", typ)
+		return rejectRec, fmt.Errorf("unexpected record type %d", typ)
 	}
 }
 

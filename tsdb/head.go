@@ -357,6 +357,10 @@ type HeadOptions struct {
 
 	// EnableFastStartup enables scraping in parallel with WAL replay but with queries still disabled.
 	EnableFastStartup bool
+
+	// WALSalvageReader enables lenient WAL/WBL reading during replay.
+	// Corrupted pages are skipped instead of aborting, maximising recovered data.
+	WALSalvageReader bool
 }
 
 const (
@@ -575,6 +579,7 @@ type headMetrics struct {
 	mmapChunksTotal           prometheus.Counter
 	walReplayUnknownRefsTotal *prometheus.CounterVec
 	wblReplayUnknownRefsTotal *prometheus.CounterVec
+	walCorruptionsSkipped     *prometheus.CounterVec
 }
 
 const (
@@ -748,6 +753,10 @@ func newHeadMetrics(h *Head, r prometheus.Registerer) *headMetrics {
 			Name: "prometheus_tsdb_wbl_replay_unknown_refs_total",
 			Help: "Total number of unknown series references encountered during WBL replay.",
 		}, []string{"type"}),
+		walCorruptionsSkipped: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "prometheus_tsdb_wal_corruptions_skipped_total",
+			Help: "Total number of WAL corruptions skipped by the lenient reader during replay.",
+		}, []string{"type"}),
 	}
 
 	if r != nil {
@@ -825,6 +834,7 @@ func newHeadMetrics(h *Head, r prometheus.Registerer) *headMetrics {
 			}),
 			m.walReplayUnknownRefsTotal,
 			m.wblReplayUnknownRefsTotal,
+			m.walCorruptionsSkipped,
 		)
 	}
 	return m
@@ -1065,10 +1075,12 @@ func (h *Head) Init(minValidTime int64) error {
 		if err != nil {
 			return fmt.Errorf("segment reader (offset=%d): %w", offset, err)
 		}
-		err = h.loadWAL(wlog.NewReader(sr), syms, multiRef, mmappedChunks, oooMmappedChunks, lastMmapRef)
+		walReader := wlog.NewReader(sr, wlog.WithLenient(h.opts.WALSalvageReader))
+		err = h.loadWAL(walReader, syms, multiRef, mmappedChunks, oooMmappedChunks, lastMmapRef)
 		if err := sr.Close(); err != nil {
 			h.logger.Warn("Error while closing the wal segments reader", "err", err)
 		}
+		counterAddNonZero(h.metrics.walCorruptionsSkipped, float64(walReader.CorruptionsSkipped()), "wal")
 		if err != nil {
 			return err
 		}
@@ -1093,10 +1105,12 @@ func (h *Head) Init(minValidTime int64) error {
 			}
 
 			sr := wlog.NewSegmentBufReader(s)
-			err = h.loadWBL(wlog.NewReader(sr), syms, multiRef, lastMmapRef)
+			wblReader := wlog.NewReader(sr, wlog.WithLenient(h.opts.WALSalvageReader))
+			err = h.loadWBL(wblReader, syms, multiRef, lastMmapRef)
 			if err := sr.Close(); err != nil {
 				h.logger.Warn("Error while closing the wbl segments reader", "err", err)
 			}
+			counterAddNonZero(h.metrics.walCorruptionsSkipped, float64(wblReader.CorruptionsSkipped()), "wbl")
 			if err != nil {
 				return &errLoadWbl{err}
 			}
@@ -1855,7 +1869,7 @@ func (h *Head) truncateWAL(mint int64) error {
 	}
 
 	h.metrics.checkpointCreationTotal.Inc()
-	if _, err = wlog.Checkpoint(h.logger, h.wal, first, last, h.keepSeriesInWALCheckpointFn(mint), mint, h.opts.EnableSTStorage.Load()); err != nil {
+	if _, err = wlog.Checkpoint(h.logger, h.wal, first, last, h.keepSeriesInWALCheckpointFn(mint), mint, h.opts.EnableSTStorage.Load(), wlog.WithLenient(h.opts.WALSalvageReader)); err != nil {
 		h.metrics.checkpointCreationFail.Inc()
 		if _, ok := errors.AsType[*wlog.CorruptionErr](err); ok {
 			h.metrics.walCorruptionsTotal.Inc()

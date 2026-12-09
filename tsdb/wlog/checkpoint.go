@@ -157,7 +157,7 @@ const (
 // it with the original WAL.
 //
 // The checkpoint starts with the minimum valid time, readable with ReadMinValidTime.
-func Checkpoint(logger *slog.Logger, w *WL, from, to int, keep func(id chunks.HeadSeriesRef) bool, mint int64, enableSTStorage bool) (*CheckpointStats, error) {
+func Checkpoint(logger *slog.Logger, w *WL, from, to int, keep func(id chunks.HeadSeriesRef) bool, mint int64, enableSTStorage bool, opts ...ReaderOption) (*CheckpointStats, error) {
 	stats := &CheckpointStats{}
 	var sgmReader io.ReadCloser
 
@@ -235,7 +235,7 @@ func Checkpoint(logger *slog.Logger, w *WL, from, to int, keep func(id chunks.He
 		return nil, fmt.Errorf("write min valid time record: %w", err)
 	}
 
-	r := NewReader(sgmReader)
+	r := NewReader(sgmReader, opts...)
 
 	var (
 		series                []record.RefSeries

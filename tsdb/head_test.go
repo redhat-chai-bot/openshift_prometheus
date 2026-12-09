@@ -7034,3 +7034,99 @@ func TestHeadAppender_DuplicateSamplesDroppedMetric(t *testing.T) {
 		require.Equal(t, 2.0, prom_testutil.ToFloat64(head.metrics.samplesAppended.WithLabelValues(sampleMetricTypeFloat)))
 	})
 }
+
+// TestHead_WALSalvageReaderMetrics verifies that opening a Head with
+// WALSalvageReader=true on a corrupted WAL:
+//   - reports walCorruptionsSkipped{type="wal"} > 0
+//   - does NOT increment walCorruptionsTotal (no Repair ran)
+//   - reports walReplayUnknownRefsTotal when series records are lost
+func TestHead_WALSalvageReaderMetrics(t *testing.T) {
+	dir := t.TempDir()
+	enc := record.Encoder{}
+
+	// Step 1: Create a WAL with series + samples. Write to separate WAL
+	// segments so that corrupting the first (series) segment leaves sample
+	// records intact in later segments, causing unknown-ref counting.
+	{
+		w, err := wlog.New(nil, nil, filepath.Join(dir, "wal"), compression.None)
+		require.NoError(t, err)
+
+		// Series record for ref 1.
+		seriesRec := enc.Series([]record.RefSeries{
+			{Ref: 1, Labels: labels.FromStrings("__name__", "metric1", "job", "test")},
+		}, nil)
+		require.NoError(t, w.Log(seriesRec))
+
+		// Write enough samples to span multiple 32KB pages so that
+		// corrupting the first page (which holds the series record)
+		// leaves sample records on later pages intact.
+		// Each sample record is ~32 bytes; a page is 32KB. We need
+		// 32768/32 ≈ 1024 records to fill one page, so write 2000+
+		// to span at least 2 pages.
+		for i := 0; i < 2500; i++ {
+			samplesRec := enc.Samples([]record.RefSample{
+				{Ref: 1, T: int64(i * 1000), V: float64(i)},
+			}, nil)
+			require.NoError(t, w.Log(samplesRec))
+		}
+
+		require.NoError(t, w.Close())
+	}
+
+	// Step 2: Corrupt the first page of the WAL segment. The series record
+	// lives there; sample records on later pages survive but reference a
+	// series the reader never saw, causing unknown-ref counting.
+	walDir := filepath.Join(dir, "wal")
+	firstSeg, _, err := wlog.Segments(walDir)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, firstSeg, 0)
+
+	segPath := wlog.SegmentName(walDir, firstSeg)
+	raw, err := os.ReadFile(segPath)
+	require.NoError(t, err)
+	require.Greater(t, len(raw), 32*1024,
+		"WAL should be larger than one page so samples survive on later pages")
+
+	// Corrupt only the first page (32KB).
+	for i := 7; i < 32*1024 && i < len(raw); i++ {
+		raw[i] ^= 0xFF
+	}
+	require.NoError(t, os.WriteFile(segPath, raw, 0o644))
+
+	// Step 3: Create chunks directory (required by Head).
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "chunks_head"), 0o777))
+
+	// Step 4: Open Head with WALSalvageReader=true.
+	{
+		w, err := wlog.New(nil, nil, walDir, compression.None)
+		require.NoError(t, err)
+
+		opts := DefaultHeadOptions()
+		opts.ChunkRange = 10000
+		opts.ChunkDirRoot = dir
+		opts.WALSalvageReader = true
+
+		h, err := NewHead(nil, nil, w, nil, opts, nil)
+		require.NoError(t, err)
+
+		// Init should succeed because lenient reader skips the corruption.
+		err = h.Init(math.MinInt64)
+		require.NoError(t, err)
+
+		// walCorruptionsSkipped{type="wal"} > 0.
+		require.Greater(t, prom_testutil.ToFloat64(h.metrics.walCorruptionsSkipped.WithLabelValues("wal")), 0.0,
+			"walCorruptionsSkipped should be > 0")
+
+		// walCorruptionsTotal == 0 (no Repair).
+		require.Equal(t, 0.0, prom_testutil.ToFloat64(h.metrics.walCorruptionsTotal),
+			"walCorruptionsTotal should be 0 since no Repair ran")
+
+		// Since the series record was corrupted, samples referencing it are unknown refs.
+		unknownSamples := prom_testutil.ToFloat64(h.metrics.walReplayUnknownRefsTotal.WithLabelValues("samples"))
+		unknownSeries := prom_testutil.ToFloat64(h.metrics.walReplayUnknownRefsTotal.WithLabelValues("series"))
+		require.Greater(t, unknownSamples+unknownSeries, 0.0,
+			"walReplayUnknownRefsTotal should be > 0 for orphaned samples/series")
+
+		require.NoError(t, h.Close())
+	}
+}
